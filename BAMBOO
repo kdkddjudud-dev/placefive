@@ -1,0 +1,536 @@
+package com.cutz.bambooauto;
+
+import java.util.ArrayDeque;
+import java.util.Deque;
+import java.util.HashMap;
+import java.util.Map;
+
+import com.mojang.brigadier.Command;
+
+import net.fabricmc.api.ClientModInitializer;
+import net.fabricmc.fabric.api.client.command.v2.ClientCommandManager;
+import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
+import net.fabricmc.fabric.api.client.command.v2.FabricClientCommandSource;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+import net.fabricmc.fabric.api.event.player.UseBlockCallback;
+import net.minecraft.client.Minecraft;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
+import net.minecraft.network.chat.Component;
+import net.minecraft.util.Mth;
+import net.minecraft.world.InteractionHand;
+import net.minecraft.world.InteractionResult;
+import net.minecraft.world.item.Items;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.HitResult;
+import net.minecraft.world.phys.Vec3;
+
+/**
+ * Client-only helper for singleplayer worlds.
+ *
+ * 1) Manual formation: plant bamboo on top of a Mud block and the mod plants
+ *    2 more on each side (relative to the direction you faced at the click).
+ *
+ * 2) Auto farm (commands):
+ *      /set a        mark point A (block you look at, else the block under you)
+ *      /set b        mark point B
+ *      /plant start  walk + plant automatically over the A-B box
+ *      /plant stop   stop immediately
+ *
+ *    The box is split into lanes 5 blocks wide along its shorter side. In each
+ *    lane the bot faces the unplanted ground, plants the CENTER block in front
+ *    of it, turns its view left and plants 2, turns right and plants 2, turns
+ *    back to face forward and steps back one block (so it never walks into its
+ *    own bamboo). At the end of a lane it crosses the free end row to the next
+ *    lane, turns around and comes back the other way: a snake pattern.
+ */
+public final class BambooAutoFormationClient implements ClientModInitializer {
+    // ------------------------------------------------------------- tuning
+    private static final int WAIT_CENTER_TICKS = 10;
+    private static final int TICKS_BETWEEN_PLACEMENTS = 1;
+
+    private static final int LANE_WIDTH = 5;
+    private static final int PLANT_INTERVAL_TICKS = 2;
+    private static final int MAX_ATTEMPTS_PER_SPOT = 3;
+    private static final int MAX_AREA_BLOCKS = 20000;
+    private static final int MESSAGE_INTERVAL_TICKS = 40;
+    private static final float MAX_TURN_PER_TICK = 30.0f;
+    private static final float PLANT_PITCH = 50.0f;
+    private static final int STUCK_WALK_TICKS = 100;
+    private static final int STUCK_ADVANCE_TICKS = 40;
+
+    // ------------------------------------------------ manual formation state
+    private static BlockPos pendingMud;
+    private static InteractionHand pendingHand;
+    private static Direction pendingForward;
+    private static int waitTicks;
+
+    private static final Deque<BlockPos> queue = new ArrayDeque<>();
+    private static InteractionHand queueHand;
+    private static int cooldown;
+
+    private static boolean placingExtras;
+
+    // ------------------------------------------------------ auto farm state
+    private enum Phase { WALK, PLANT }
+
+    private static BlockPos pointA;
+    private static BlockPos pointB;
+    private static boolean planting;
+    private static Phase phase;
+
+    private static boolean alongIsX;
+    private static int aMin, aMax, cMin, cMax, boxY;
+    private static int laneCount, lane, laneCenter, laneFs, standIdx, startIdx, endIdx, prevEndIdx;
+    private static boolean advancing;
+    private static int advanceTarget;
+
+    private static final Deque<int[]> waypoints = new ArrayDeque<>();
+    private static final Map<BlockPos, Integer> attempts = new HashMap<>();
+    private static int plantCooldown;
+    private static int messageCooldown;
+    private static int stuckTicks;
+    private static Vec3 lastPos;
+    private static int plantedTotal;
+
+    @Override
+    public void onInitializeClient() {
+        UseBlockCallback.EVENT.register((player, level, hand, hit) -> {
+            if (placingExtras || planting || !level.isClientSide()) {
+                return InteractionResult.PASS;
+            }
+            if (!player.getItemInHand(hand).is(Items.BAMBOO)) {
+                return InteractionResult.PASS;
+            }
+
+            BlockPos clicked = hit.getBlockPos();
+            if (hit.getDirection() == Direction.UP
+                    && level.getBlockState(clicked).is(Blocks.MUD)
+                    && level.getBlockState(clicked.above()).canBeReplaced()) {
+                queue.clear();
+                pendingMud = clicked.immutable();
+                pendingHand = hand;
+                pendingForward = player.getDirection();
+                waitTicks = 0;
+            }
+            return InteractionResult.PASS;
+        });
+
+        ClientCommandRegistrationCallback.EVENT.register((dispatcher, registryAccess) -> {
+            dispatcher.register(ClientCommandManager.literal("set")
+                    .then(ClientCommandManager.literal("a")
+                            .executes(ctx -> setPoint(ctx.getSource(), true)))
+                    .then(ClientCommandManager.literal("b")
+                            .executes(ctx -> setPoint(ctx.getSource(), false))));
+
+            dispatcher.register(ClientCommandManager.literal("plant")
+                    .then(ClientCommandManager.literal("start")
+                            .executes(ctx -> startPlanting(ctx.getSource())))
+                    .then(ClientCommandManager.literal("stop")
+                            .executes(ctx -> stopPlanting(ctx.getSource()))));
+        });
+
+        ClientTickEvents.END_CLIENT_TICK.register(client -> {
+            if (client.player == null || client.level == null || client.gameMode == null) {
+                resetAll(client);
+                return;
+            }
+
+            if (planting) {
+                tickAuto(client);
+            } else if (pendingMud != null) {
+                waitForCenter(client);
+            } else if (!queue.isEmpty()) {
+                processQueue(client);
+            }
+        });
+    }
+
+    // ================================================================ commands
+
+    private static int setPoint(FabricClientCommandSource source, boolean isA) {
+        Minecraft client = Minecraft.getInstance();
+        if (client.player == null) {
+            return 0;
+        }
+
+        BlockPos pos;
+        if (client.hitResult instanceof BlockHitResult bhr
+                && bhr.getType() == HitResult.Type.BLOCK) {
+            pos = bhr.getBlockPos().immutable();
+        } else {
+            pos = client.player.blockPosition().below();
+        }
+
+        if (isA) {
+            pointA = pos;
+        } else {
+            pointB = pos;
+        }
+        source.sendFeedback(Component.literal(
+                "ตั้งจุด " + (isA ? "A" : "B") + " ที่ "
+                        + pos.getX() + " " + pos.getY() + " " + pos.getZ()));
+        return Command.SINGLE_SUCCESS;
+    }
+
+    private static int startPlanting(FabricClientCommandSource source) {
+        if (pointA == null || pointB == null) {
+            source.sendFeedback(Component.literal("ยังตั้งจุดไม่ครบ ใช้ /set a และ /set b ก่อน"));
+            return 0;
+        }
+
+        int minX = Math.min(pointA.getX(), pointB.getX());
+        int maxX = Math.max(pointA.getX(), pointB.getX());
+        int minZ = Math.min(pointA.getZ(), pointB.getZ());
+        int maxZ = Math.max(pointA.getZ(), pointB.getZ());
+
+        long size = (long) (maxX - minX + 1) * (maxZ - minZ + 1);
+        if (size > MAX_AREA_BLOCKS) {
+            source.sendFeedback(Component.literal(
+                    "พื้นที่ใหญ่เกินไป (" + size + " บล็อก, สูงสุด " + MAX_AREA_BLOCKS + ")"));
+            return 0;
+        }
+
+        // Lanes run along the longer side.
+        alongIsX = (maxX - minX) >= (maxZ - minZ);
+        aMin = alongIsX ? minX : minZ;
+        aMax = alongIsX ? maxX : maxZ;
+        cMin = alongIsX ? minZ : minX;
+        cMax = alongIsX ? maxZ : maxX;
+        boxY = pointA.getY();
+
+        if (aMax - aMin < 1) {
+            source.sendFeedback(Component.literal("พื้นที่แคบเกินไป ด้านยาวต้องมีอย่างน้อย 2 บล็อก"));
+            return 0;
+        }
+
+        laneCount = (cMax - cMin) / LANE_WIDTH + 1;
+        queue.clear();
+        resetPending();
+        attempts.clear();
+        plantCooldown = 0;
+        messageCooldown = 0;
+        plantedTotal = 0;
+        planting = true;
+        startLane(0, 0);
+        source.sendFeedback(Component.literal(
+                "เริ่มปลูกอัตโนมัติ " + laneCount + " เลน ถือไผ่ไว้ในมือ (/plant stop เพื่อหยุด)"));
+        return Command.SINGLE_SUCCESS;
+    }
+
+    private static int stopPlanting(FabricClientCommandSource source) {
+        if (!planting) {
+            source.sendFeedback(Component.literal("ตอนนี้ไม่ได้กำลังปลูกอยู่"));
+            return 0;
+        }
+        endAuto(Minecraft.getInstance());
+        source.sendFeedback(Component.literal("หยุดปลูกแล้ว (ปลูกไปทั้งหมด " + plantedTotal + " ต้น)"));
+        return Command.SINGLE_SUCCESS;
+    }
+
+    // ============================================================== auto farm
+
+    private static int laneCenterOf(int k) {
+        int lo = cMin + k * LANE_WIDTH;
+        int w = Math.min(LANE_WIDTH, cMax - lo + 1);
+        return lo + (w - 1) / 2;
+    }
+
+    /**
+     * Even lanes face aMin and walk backwards toward aMax; odd lanes the reverse
+     * (snake pattern). Facing the unplanted ground, the bot plants the CENTER
+     * block in front of it first, then turns its view left and plants 2, turns
+     * right and plants 2, turns back to face forward and steps back one block.
+     */
+    private static void startLane(int k, int prevStand) {
+        int prevEnd = endIdx;
+        lane = k;
+        laneCenter = laneCenterOf(k);
+        laneFs = (k % 2 == 0) ? -1 : 1;
+        startIdx = (k % 2 == 0) ? aMin + 1 : aMax - 1;
+        endIdx = (k % 2 == 0) ? aMax : aMin;
+        prevEndIdx = prevEnd;
+        standIdx = startIdx;
+        advancing = false;
+        stuckTicks = 0;
+        lastPos = null;
+
+        waypoints.clear();
+        if (k > 0) {
+            // Cross the (unplanted) end row first, then step into the lane.
+            waypoints.add(new int[] { prevStand, laneCenter });
+        }
+        waypoints.add(new int[] { standIdx, laneCenter });
+        phase = Phase.WALK;
+    }
+
+    private static void tickAuto(Minecraft client) {
+        if (messageCooldown > 0) {
+            messageCooldown--;
+        }
+
+        InteractionHand hand = bambooHand(client);
+        if (hand == null) {
+            setKeys(client, false, false, false, false, false);
+            actionBar(client, "ถือไผ่ไว้ในมือเพื่อปลูกต่อ");
+            return;
+        }
+
+        if (phase == Phase.WALK) {
+            tickWalk(client);
+        } else {
+            tickPlant(client, hand);
+        }
+    }
+
+    private static void tickWalk(Minecraft client) {
+        int[] wp = waypoints.peek();
+        if (wp == null) {
+            phase = Phase.PLANT;
+            setKeys(client, false, false, false, false, false);
+            return;
+        }
+
+        Vec3 pos = client.player.position();
+        double dx = cellX(wp[0], wp[1]) - pos.x;
+        double dz = cellZ(wp[0], wp[1]) - pos.z;
+        double dist = Math.sqrt(dx * dx + dz * dz);
+
+        if (dist < 0.3) {
+            waypoints.poll();
+            stuckTicks = 0;
+            lastPos = null;
+            setKeys(client, false, false, false, false, false);
+            return;
+        }
+
+        float yaw = (float) Math.toDegrees(Math.atan2(-dx, dz));
+        float remaining = turnToward(client, yaw, 10.0f);
+
+        updateStuck(pos);
+        if (stuckTicks > STUCK_WALK_TICKS) {
+            client.player.displayClientMessage(
+                    Component.literal("เดินไปต่อไม่ได้ (ติดสิ่งกีดขวาง) หยุดปลูก"), false);
+            endAuto(client);
+            return;
+        }
+
+        boolean forward = remaining < 30.0f;
+        boolean jump = forward && client.player.horizontalCollision;
+        setKeys(client, forward, false, false, false, jump);
+    }
+
+    private static void tickPlant(Minecraft client, InteractionHand hand) {
+        Direction facing = alongDir(laneFs > 0);
+
+        if (advancing) {
+            float yawError = turnToward(client, facing.toYRot(), PLANT_PITCH);
+            tickStepBack(client, facing, yawError);
+            return;
+        }
+
+        setKeys(client, false, false, false, false, false);
+
+        BlockPos target = nextTarget(client, facing);
+        if (target == null) {
+            // Row done: turn back to face forward, then step back (or end the lane).
+            float yawError = turnToward(client, facing.toYRot(), PLANT_PITCH);
+            if (yawError > 5.0f) {
+                return;
+            }
+            int next = standIdx - laneFs;
+            if (next < aMin || next > aMax) {
+                nextLane(client);
+                return;
+            }
+            advancing = true;
+            advanceTarget = next;
+            stuckTicks = 0;
+            lastPos = null;
+            return;
+        }
+
+        // Turn the view toward the block we are about to plant on.
+        float yawError = lookAt(client, target);
+
+        if (plantCooldown > 0) {
+            plantCooldown--;
+            return;
+        }
+        if (yawError > 6.0f) {
+            return;
+        }
+
+        attempts.merge(target, 1, Integer::sum);
+        plantedTotal++;
+        plant(client, target, hand);
+        plantCooldown = PLANT_INTERVAL_TICKS - 1;
+    }
+
+    /**
+     * Next block to plant on, in this order: center in front, then 2 on the
+     * left (far to near), then 2 on the right (far to near). At the start of a
+     * lane it also picks up reachable cells left open on the previous lane's
+     * end row.
+     */
+    private static BlockPos nextTarget(Minecraft client, Direction facing) {
+        Direction crossPositive = alongIsX ? Direction.SOUTH : Direction.EAST;
+        int leftSign = (facing.getCounterClockWise() == crossPositive) ? 1 : -1;
+        int[] offsets = { 0, 2 * leftSign, leftSign, -2 * leftSign, -leftSign };
+
+        int ahead = standIdx + laneFs;
+        if (ahead >= aMin && ahead <= aMax) {
+            for (int off : offsets) {
+                int c = laneCenter + off;
+                if (c < cMin || c > cMax) {
+                    continue;
+                }
+                BlockPos mud = cell(ahead, c);
+                if (canPlantAt(client, mud)) {
+                    return mud;
+                }
+            }
+        }
+
+        if (lane > 0 && standIdx == startIdx) {
+            int prevCenter = laneCenterOf(lane - 1);
+            for (int off = -2; off <= 2; off++) {
+                int c = prevCenter + off;
+                if (c < cMin || c > cMax) {
+                    continue;
+                }
+                BlockPos mud = cell(prevEndIdx, c);
+                if (canPlantAt(client, mud)) {
+                    return mud;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static boolean canPlantAt(Minecraft client, BlockPos mud) {
+        return isFreeMud(client.level, mud)
+                && attempts.getOrDefault(mud, 0) < MAX_ATTEMPTS_PER_SPOT
+                && client.player.canInteractWithBlock(mud, 0.0);
+    }
+
+    /** Smoothly aim at the top of a block; returns the yaw error left. */
+    private static float lookAt(Minecraft client, BlockPos mud) {
+        var player = client.player;
+        double dx = mud.getX() + 0.5 - player.getX();
+        double dz = mud.getZ() + 0.5 - player.getZ();
+        double horizontal = Math.max(0.3, Math.sqrt(dx * dx + dz * dz));
+        double dy = player.getEyeY() - (mud.getY() + 1.0);
+
+        float yaw = (float) Math.toDegrees(Math.atan2(-dx, dz));
+        float pitch = (float) Math.toDegrees(Math.atan2(dy, horizontal));
+        return turnToward(client, yaw, Mth.clamp(pitch, 0.0f, 85.0f));
+    }
+
+    private static void tickStepBack(Minecraft client, Direction facing, float yawError) {
+        if (yawError > 20.0f) {
+            setKeys(client, false, false, false, false, false);
+            return;
+        }
+
+        Vec3 pos = client.player.position();
+        double targetAlong = alongIsX ? cellX(advanceTarget, laneCenter) : cellZ(advanceTarget, laneCenter);
+        double targetCross = alongIsX ? cellZ(advanceTarget, laneCenter) : cellX(advanceTarget, laneCenter);
+        double posAlong = alongIsX ? pos.x : pos.z;
+        double posCross = alongIsX ? pos.z : pos.x;
+
+        // Positive = still have to move backwards (against the facing direction).
+        double toGo = (targetAlong - posAlong) * (-laneFs);
+        if (toGo < 0.1) {
+            standIdx = advanceTarget;
+            advancing = false;
+            setKeys(client, false, false, false, false, false);
+            return;
+        }
+
+        updateStuck(pos);
+        if (stuckTicks > STUCK_ADVANCE_TICKS) {
+            // Blocked behind us: treat as the end of this lane.
+            advancing = false;
+            nextLane(client);
+            return;
+        }
+
+        // Stay centered on the lane by strafing.
+        double crossErr = targetCross - posCross;
+        double offX = alongIsX ? 0.0 : crossErr;
+        double offZ = alongIsX ? crossErr : 0.0;
+        Direction left = facing.getCounterClockWise();
+        double leftDot = left.getStepX() * offX + left.getStepZ() * offZ;
+        boolean strafeLeft = leftDot > 0.1;
+        boolean strafeRight = leftDot < -0.1;
+
+        boolean jump = client.player.horizontalCollision;
+        setKeys(client, false, true, strafeLeft, strafeRight, jump);
+    }
+
+    private static void nextLane(Minecraft client) {
+        int prevStand = standIdx;
+        advancing = false;
+        setKeys(client, false, false, false, false, false);
+        if (lane + 1 >= laneCount) {
+            client.player.displayClientMessage(
+                    Component.literal("ปลูกครบทุกเลนแล้ว (ปลูกไปทั้งหมด " + plantedTotal + " ต้น)"), false);
+            endAuto(client);
+            return;
+        }
+        startLane(lane + 1, prevStand);
+    }
+
+    private static void endAuto(Minecraft client) {
+        planting = false;
+        phase = null;
+        advancing = false;
+        waypoints.clear();
+        attempts.clear();
+        if (client != null) {
+            setKeys(client, false, false, false, false, false);
+        }
+    }
+
+    // ----------------------------------------------------------- auto helpers
+
+    private static BlockPos cell(int a, int c) {
+        return alongIsX ? new BlockPos(a, boxY, c) : new BlockPos(c, boxY, a);
+    }
+
+    private static double cellX(int a, int c) {
+        return (alongIsX ? a : c) + 0.5;
+    }
+
+    private static double cellZ(int a, int c) {
+        return (alongIsX ? c : a) + 0.5;
+    }
+
+    private static Direction alongDir(boolean positive) {
+        if (alongIsX) {
+            return positive ? Direction.EAST : Direction.WEST;
+        }
+        return positive ? Direction.SOUTH : Direction.NORTH;
+    }
+
+    private static void updateStuck(Vec3 pos) {
+        if (lastPos != null && pos.distanceToSqr(lastPos) < 0.0004) {
+            stuckTicks++;
+        } else {
+            stuckTicks = 0;
+        }
+        lastPos = pos;
+    }
+
+    /** Smoothly rotate toward the target; returns the yaw error still left. */
+    private static float turnToward(Minecraft client, float targetYaw, float targetPitch) {
+        var player = client.player;
+        float diff = Mth.wrapDegrees(targetYaw - player.getYRot());
+        float step = Mth.clamp(diff, -MAX_TURN_PER_TICK, MAX_TURN_PER_TICK);
+        player.setYRot(player.getYRot() + step);
+
+        float pitchStep = Mth.clamp(targetPitch - player.getXRot(), -MAX_TURN_PER_TICK, MAX_TURN_PER_TICK);
+        player.setX
