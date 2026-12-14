@@ -1,23 +1,80 @@
-name: Build jar
-on: [push, workflow_dispatch]
-jobs:
-  build:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Unzip project
-        run: unzip -o 'BambooAutoFormation-auto4*.zip'
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: 25
-      - uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: current
-      - name: Build
-        working-directory: BambooAutoFormation
-        run: gradle build
-      - uses: actions/upload-artifact@v4
-        with:
-          name: bamboo
-          path: BambooAutoFormation/build/libs/*.jar
+package com.example.bridge;
+
+import com.mojang.blaze3d.platform.InputConstants;
+import net.fabricmc.api.ClientModInitializer;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+import net.fabricmc.fabric.api.client.keymapping.v1.KeyMappingHelper;
+import net.minecraft.client.KeyMapping;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.GuiGraphics;
+import net.minecraft.client.gui.components.Button;
+import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.network.chat.Component;
+
+/**
+ * DRAFT - not compiled/tested (original source of bridge-mod was not provided).
+ * Register in fabric.mod.json -> entrypoints.client: "com.example.bridge.ZenithUi"
+ *
+ * Press L to open the UI. Everything is controlled from the UI buttons:
+ *   Set Point A / Set Point B / Plant START / Plant STOP
+ * No chat commands are registered here. The old "/set a", "/set b", ".start",
+ * ".stop" handlers in BambooMod must be deleted from its source.
+ */
+public class ZenithUi implements ClientModInitializer {
+
+    static final int PANEL = 0xE0301A5C, BORDER = 0xFFB066FF, TEXT = 0xFFFFFFFF;
+    static KeyMapping openKey;
+
+    @Override
+    public void onInitializeClient() {
+        openKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
+                "key.bridge-mod.open_ui", InputConstants.Type.KEYBOARD,
+                InputConstants.KEY_L, KeyMapping.Category.MISC));
+
+        ClientTickEvents.END_CLIENT_TICK.register(mc -> {
+            while (openKey.consumeClick()) {
+                if (mc.screen == null) mc.setScreen(new ZenithScreen());
+            }
+        });
+    }
+
+    static void say(String s) {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.player != null) mc.player.sendSystemMessage(Component.literal(s));
+    }
+
+    /** TODO: replace bodies with calls into BambooMod (mark1/mark2/begin/stop). */
+    static final class BambooHooks {
+        static void setA()  { /* BambooMod: mark point 1 at player position */ }
+        static void setB()  { /* BambooMod: mark point 2 at player position */ }
+        static void start() { /* BambooMod: begin() */ }
+        static void stop()  { /* BambooMod: stop(mc) */ }
+    }
+
+    static final class ZenithScreen extends Screen {
+        ZenithScreen() { super(Component.literal("ZenithClient")); }
+
+        @Override
+        protected void init() {
+            int x = width / 2 - 100, y = height / 2 - 60;
+            addRenderableWidget(Button.builder(Component.literal("Set Point A"),
+                    b -> { BambooHooks.setA(); say("Point A set"); }).bounds(x, y, 200, 20).build());
+            addRenderableWidget(Button.builder(Component.literal("Set Point B"),
+                    b -> { BambooHooks.setB(); say("Point B set"); }).bounds(x, y + 24, 200, 20).build());
+            addRenderableWidget(Button.builder(Component.literal("Plant START"),
+                    b -> { BambooHooks.start(); say("Plant: START"); }).bounds(x, y + 48, 200, 20).build());
+            addRenderableWidget(Button.builder(Component.literal("Plant STOP"),
+                    b -> { BambooHooks.stop(); say("Plant: STOP"); }).bounds(x, y + 72, 200, 20).build());
+        }
+
+        @Override
+        public void render(GuiGraphics g, int mx, int my, float delta) {
+            int x = width / 2 - 120, y = height / 2 - 100, w = 240, h = 200;
+            g.fill(x, y, x + w, y + h, PANEL);
+            g.renderOutline(x, y, w, h, BORDER);
+            g.drawCenteredString(font, "ZENITHCLIENT", width / 2, y + 10, TEXT);
+            g.drawCenteredString(font, "Fabric Client", width / 2, y + 22, 0xFFCCAAFF);
+            super.render(g, mx, my, delta);
+        }
+    }
+}
